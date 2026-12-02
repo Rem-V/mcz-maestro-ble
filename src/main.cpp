@@ -42,6 +42,37 @@
 #  define OVEN_TZ "CET-1CEST,M3.5.0,M10.5.0/3"   // fallback
 #endif
 
+// ---- BLE "cycle" mode ---------------------------------------------------------
+// The oven accepts ONE BLE connection at a time. In cycle mode the ESP behaves like the
+// original MCZ remote: it connects briefly, refreshes the state, sends the queued commands
+// (MQTT / display / serial), disconnects and then waits a few seconds before the next
+// window - so the remote (room-temperature probe) can still use the oven in between.
+// All values can be overridden in config.h. Runtime switch: serial 'cycle on|off'.
+#ifndef BLE_CYCLE_MODE
+#  define BLE_CYCLE_MODE 1             // 1 = short sessions, 0 = permanent connection (old behaviour)
+#endif
+#ifndef BLE_PAUSE_MS
+#  define BLE_PAUSE_MS 30000           // pause between two windows
+#endif
+#ifndef BLE_JITTER_MS
+#  define BLE_JITTER_MS 5000           // + random 0..JITTER (avoids staying in sync with the remote)
+#endif
+#ifndef BLE_WINDOW_MIN_MS
+#  define BLE_WINDOW_MIN_MS 1500       // never close a window faster than this
+#endif
+#ifndef BLE_WINDOW_MAX_MS
+#  define BLE_WINDOW_MAX_MS 15000      // hard limit: close the window even if not everything is done
+#endif
+#ifndef BLE_POLL_MS
+#  define BLE_POLL_MS 700              // read spacing inside a window (>= oven response latency)
+#endif
+#ifndef BLE_OFFLINE_MS
+#  define BLE_OFFLINE_MS 180000        // oven reported "offline" after this long without a connection
+#endif
+#ifndef BLE_CONNECT_TIMEOUT_S
+#  define BLE_CONNECT_TIMEOUT_S 5      // connect() blocks at most this long, in SECONDS (NimBLE 1.x)
+#endif
+
 
 // ---- Crypto constants (firmware-verified) ----------------------------------
 static const uint8_t KEY1[16] = {0x6e,0x29,0x6b,0x0b,0xbb,0x1d,0x43,0xf3,0x6e,0x47,0xf7,0x2e,0x7b,0x6f,0x2e,0x77};
@@ -79,6 +110,41 @@ static uint16_t*     g_rawDst = nullptr;
 static volatile int  g_rawGot = -1;
 static bool     g_logRaw = true;        // verbose Modbus dumps (quieter via 'log off')
 static const uint32_t POLL_INTERVAL_MS = 2500;  // auto-poll rate per status block
+
+// ---- Cycle mode state + command queue --------------------------------------
+static bool     g_cycle      = (BLE_CYCLE_MODE != 0);
+static uint32_t g_nextScanAt = 0;       // earliest moment for the next scan/connect (pause between windows)
+static uint32_t g_winStart   = 0;       // start of the current window
+static uint32_t g_lastWinMs  = 0;       // last successful connect (for the "offline" timeout)
+static uint32_t g_lastTxMs   = 0;       // last frame sent (spacing + "let the answer arrive" guard)
+static uint32_t g_closeMs    = 0;
+static bool     g_closing    = false;
+static uint8_t  g_pollSent   = 0;       // status reads sent in this window
+
+// Writes are queued while the link is down and sent in the next window. Latest value per
+// register wins. Entries are kept until the oven echoes them (retry in the next window),
+// except toggles/acks (power, alarm reset): a blind retry could flip the state back.
+struct PendW { uint16_t reg, val; bool used, sent, retry; };
+static const int PEND_MAX = 8;
+static PendW g_pend[PEND_MAX];
+static uint32_t cyclePause(){ return BLE_PAUSE_MS + (BLE_JITTER_MS ? (uint32_t)random(BLE_JITTER_MS) : 0); }
+static void pendPush(uint16_t reg, uint16_t val){
+  bool retry = !(reg==REG_ONOFF || reg==REG_ALARM_RESET);
+  int freeSlot = -1;
+  for(int i=0;i<PEND_MAX;i++){
+    if(g_pend[i].used && g_pend[i].reg==reg){                 // same register: newest value wins
+      g_pend[i].val=val; g_pend[i].sent=false; g_pend[i].retry=retry; freeSlot=-2; break; }
+    if(!g_pend[i].used && freeSlot==-1) freeSlot=i;
+  }
+  if(freeSlot>=0) g_pend[freeSlot] = PendW{reg,val,true,false,retry};
+  else if(freeSlot==-1){ Serial.println("!! write queue full - command dropped"); return; }
+  Serial.printf(">> queued reg=0x%04X val=%u (sent in the BLE window)\n", reg, val);
+}
+static void pendConfirm(uint16_t reg){                         // oven echoed the write
+  for(int i=0;i<PEND_MAX;i++) if(g_pend[i].used && g_pend[i].sent && g_pend[i].reg==reg) g_pend[i].used=false;
+}
+static void pendRelease(){ for(int i=0;i<PEND_MAX;i++) g_pend[i].sent=false; }   // link lost -> resend later
+static bool pendBusy(){ for(int i=0;i<PEND_MAX;i++) if(g_pend[i].used) return true; return false; }
 
 // ---- Modbus CRC16 ----------------------------------------------------------
 static uint16_t modbusCRC(const uint8_t *d, size_t n) {
@@ -123,6 +189,7 @@ static void writeFrame(const uint8_t *pdu, size_t pduLen) {
   uint8_t ct[64]; size_t n = buildFrame(pdu, pduLen, ct);
   Serial.print(">> abf1 <- "); for(size_t i=0;i<n;i++) Serial.printf("%02X",ct[i]); Serial.println();
   g_abf1->writeValue(ct, n, false);   // WriteNoResponse
+  g_lastTxMs = millis();
 }
 
 static void sendRead(uint16_t reg, uint16_t count) {
@@ -130,9 +197,25 @@ static void sendRead(uint16_t reg, uint16_t count) {
   uint8_t pdu[6]={0x01,0x03,(uint8_t)(reg>>8),(uint8_t)reg,(uint8_t)(count>>8),(uint8_t)count};
   Serial.printf("Modbus READ  reg=0x%04X count=%u\n", reg, count); writeFrame(pdu,6);
 }
-static void sendWrite(uint16_t reg, uint16_t val) {
+static void sendWriteNow(uint16_t reg, uint16_t val) {
   uint8_t pdu[6]={0x01,0x06,(uint8_t)(reg>>8),(uint8_t)reg,(uint8_t)(val>>8),(uint8_t)val};
   Serial.printf("Modbus WRITE reg=0x%04X val=0x%04X\n", reg, val); writeFrame(pdu,6);
+}
+// All command writes go through here. Cycle mode: queue (sent by pendFlush in the next window).
+static void sendWrite(uint16_t reg, uint16_t val) {
+  if(g_cycle){ pendPush(reg, val); return; }
+  sendWriteNow(reg, val);
+}
+// Send one queued write per call (spaced 300 ms) while the link is up.
+static void pendFlush(){
+  if(!g_connected || !g_abf1) return;
+  if(millis()-g_lastTxMs < 300) return;
+  for(int i=0;i<PEND_MAX;i++) if(g_pend[i].used && !g_pend[i].sent){
+    sendWriteNow(g_pend[i].reg, g_pend[i].val);
+    g_pend[i].sent = true;
+    if(!g_pend[i].retry) g_pend[i].used = false;               // toggle/ack: fire once
+    return;
+  }
 }
 // Modbus function 0x10 = write multiple registers (atomic block). Needed e.g. for the
 // date/time set, where the module only commits the date as one transaction.
@@ -201,6 +284,8 @@ void ovenApplyReg(uint16_t reg, uint16_t val){
                           if(g_caps.fanLevels>5) g_caps.fanLevels=5;
                           if(g_caps.fanLevels<1) g_caps.fanLevels=1; break;
     case REG_ROOM:    { float c=val/10.0f; if(g_oven.roomC!=c)    {g_oven.roomC=c;     bumpSeq();} } break;
+    case REG_NTC2:    if(val!=SENTINEL16){ float c=val/10.0f; if(g_oven.ntc2C!=c) {g_oven.ntc2C=c;  bumpSeq();} } break;
+    case REG_AMB_INSTALL: if(val!=SENTINEL16){ float c=val/10.0f; if(g_oven.ambC!=c){g_oven.ambC=c; bumpSeq();} } break;
     case REG_BOILER_T:{ float c=val/10.0f; if(g_oven.boilerC!=c)  {g_oven.boilerC=c;   bumpSeq();} } break;
     case REG_PUFFER_T:{ float c=val/10.0f; if(g_oven.pufferC!=c)  {g_oven.pufferC=c;   bumpSeq();} } break;
     case REG_HYST_AMB_NEG:{ float c=val/10.0f; if(g_oven.hystAmbNeg!=c){g_oven.hystAmbNeg=c;bumpSeq();} } break;
@@ -355,6 +440,8 @@ static void printStatus(){
                                               g_caps.boiler?", boiler":"", g_caps.puffer?", puffer":"",
                                               g_caps.clima?", clima":"", g_caps.bancaDati.c_str());
   if (!isnan(g_oven.roomC))     Serial.printf("  Room temp        = %.1f C\n", g_oven.roomC);
+  if (!isnan(g_oven.ambC))      Serial.printf("  Ambient (0x0326) = %.1f C\n", g_oven.ambC);
+  if (!isnan(g_oven.ntc2C))     Serial.printf("  NTC2 (0x02BD)    = %.1f C\n", g_oven.ntc2C);
   if (!isnan(g_oven.setpointC)) Serial.printf("  Setpoint         = %.1f C\n", g_oven.setpointC);
   if (g_caps.hydro && !isnan(g_oven.boilerC)) Serial.printf("  Boiler temp      = %.1f C\n", g_oven.boilerC);
   if (g_caps.puffer && !isnan(g_oven.pufferC)) Serial.printf("  Puffer temp      = %.1f C\n", g_oven.pufferC);
@@ -472,6 +559,7 @@ static void notifyCB(NimBLERemoteCharacteristic*, uint8_t *data, size_t len, boo
     uint16_t reg=(mb[2]<<8)|mb[3], val=(mb[4]<<8)|mb[5];
     Serial.printf("       WRITE echo reg=0x%04X val=0x%04X (accepted)\n", reg, val);
     ovenApplyReg(reg, val);                                    // WRITE echo confirmed -> apply
+    pendConfirm(reg);                                          // cycle mode: drop it from the queue
   }
 }
 
@@ -507,7 +595,8 @@ static ScanCB g_scanCb;
 class CliCB : public NimBLEClientCallbacks {
   void onConnect(NimBLEClient*) override { g_linkUp=true; Serial.println(">> connected."); }
   void onDisconnect(NimBLEClient*) override { g_linkUp=false; g_connected=false; g_abf1=g_abf2=nullptr;
-    g_oven.bleOnline=false; Serial.println(">> disconnected."); }
+    if(!g_cycle) g_oven.bleOnline=false;   // cycle mode: a planned disconnect is not "offline" (see cycleTick)
+    Serial.println(">> disconnected."); }
 };
 static CliCB g_cliCb;
 static void setupChars() {
@@ -517,9 +606,16 @@ static void setupChars() {
   g_abf2=s->getCharacteristic(NimBLEUUID((uint16_t)0xABF2));
   Serial.printf("   abf1=%s abf2=%s\n", g_abf1?"ok":"-", g_abf2?"ok":"-");
   if (g_abf2 && g_abf2->canNotify()) { g_abf2->subscribe(true, notifyCB); Serial.println("   abf2 notify subscribed."); }
-  g_caps = OvenCaps{};              // fresh capability scan for this (possibly different) oven
-  g_alarmDone=false; g_alarmDirty=true; g_alarmScanning=false; g_alarmIndex=-1; g_alarmLivePrev=-1;
-  for(int k=0;k<10;k++) g_oven.alarmHist[k]=-1;
+  // Fresh capability/alarm scan for a new (possibly different) oven. In cycle mode the same
+  // oven reconnects every few seconds: keep what is already known (also a partly finished
+  // scan resumes in the next window) instead of re-reading ~10 s of registers each time.
+  static String s_stateMac;
+  if(!g_cycle || s_stateMac != g_ovenMac){
+    g_caps = OvenCaps{};
+    g_alarmDone=false; g_alarmDirty=true; g_alarmScanning=false; g_alarmIndex=-1; g_alarmLivePrev=-1;
+    for(int k=0;k<10;k++) g_oven.alarmHist[k]=-1;
+    s_stateMac = g_ovenMac;
+  }
   g_oven.bleOnline = true;
   Serial.println("\n>> Ready. 'help' for commands. Start with 'poll' or 'r 02bc 33'.\n");
 }
@@ -529,6 +625,7 @@ static bool connectTarget() {
   if(g_client){ NimBLEDevice::deleteClient(g_client); g_client=nullptr; }   // never leak a client
   g_client = NimBLEDevice::createClient();
   g_client->setClientCallbacks(&g_cliCb, false);   // false: don't delete callback object
+  if(g_cycle) g_client->setConnectTimeout(BLE_CONNECT_TIMEOUT_S);   // remote grabbed the oven first -> give up fast
   if(!g_client->connect(g_target)){ Serial.println(">> Connect error");
     NimBLEDevice::deleteClient(g_client); g_client=nullptr; return false; }
   g_linkUp = true;   // NimBLE connect() is synchronous
@@ -547,7 +644,11 @@ static void handleLine(String line){
   line.trim(); if(!line.length()) return; String low=line; low.toLowerCase();
   if(low=="help"){
     Serial.println("temp <c> | power <1-5> | mode <0-4> | fan <auto|1-5> | silent <on|off> | "
-                   "on | off | ack | settime | alarms | getchrono | status | poll | scan | target <mac|none> | log <on|off> | r <regHex> <count> | w <regHex> <valHex> | wm <regHex> <v..> | ctr <hex> | help"); return; }
+                   "on | off | ack | settime | alarms | getchrono | status | poll | cycle [on|off] | scan | target <mac|none> | log <on|off> | r <regHex> <count> | w <regHex> <valHex> | wm <regHex> <v..> | ctr <hex> | help"); return; }
+  if(low=="cycle"){ Serial.printf(">> cycle mode %s (pause %d+rand%d ms, window max %d ms)\n",
+    g_cycle?"ON":"OFF", (int)BLE_PAUSE_MS, (int)BLE_JITTER_MS, (int)BLE_WINDOW_MAX_MS); return; }
+  if(low=="cycle on"){ g_cycle=true; g_winStart=millis(); g_pollSent=0; Serial.println(">> cycle ON"); return; }
+  if(low=="cycle off"){ g_cycle=false; Serial.println(">> cycle OFF (permanent BLE link)"); return; }
   if(low=="poll"){ sendRead(0x02BC,0x33); return; }
   if(low=="status"){ printStatus(); return; }
   if(low=="on"){ ovenSetOnOff(true); return; }
@@ -646,7 +747,7 @@ static void startScan(){
 void bleScanListStart(){
   if (g_client && g_connected) g_client->disconnect();
   if (g_target){ delete g_target; g_target=nullptr; }
-  g_connected=false; g_scanCount=0; g_scanListMode=true;
+  g_connected=false; g_scanCount=0; g_scanListMode=true; g_nextScanAt=0;
   startScan();
 }
 void bleScanListStop(){ g_scanListMode=false; g_scanCount=0; }   // normal auto-connect afterwards
@@ -743,7 +844,7 @@ static void pollTick(){
   if(!g_caps.detected){ capScan(); return; }        // capability scan first, then poll
   if(g_alarmScanning) return;                        // let the alarm-log read finish (single read)
   uint32_t now=millis();
-  if(now-last < POLL_INTERVAL_MS) return;
+  if(now-last < (g_cycle ? (uint32_t)BLE_POLL_MS : POLL_INTERVAL_MS)) return;
   last=now;
   // Always poll status blocks; while the serial number is missing, also read 0x0ADC
   // as the 4th step (does NOT block the status blocks -> no starvation if an oven
@@ -757,6 +858,37 @@ static void pollTick(){
     case 3: sendRead(0x0ADC,  8); break;   // serial number (only while unknown)
   }
   idx = (idx+1) % steps;
+  if(g_pollSent<255) g_pollSent++;
+}
+// Cycle mode: decide when the current BLE window is over, then disconnect and start the pause.
+// A window is complete when: capability + alarm scan known, one full status round read,
+// every queued write echoed by the oven, and the last frame had time to be answered.
+// Otherwise the hard limit BLE_WINDOW_MAX_MS closes it (unfinished work resumes next window).
+static void cycleTick(){
+  if(!g_cycle) return;
+  uint32_t now=millis();
+  if(g_oven.bleOnline && !g_connected && g_lastWinMs && now-g_lastWinMs > BLE_OFFLINE_MS){
+    g_oven.bleOnline=false; bumpSeq();
+    Serial.println(">> oven unreachable for too long -> reported offline");
+  }
+  if(!g_connected || !g_abf1 || !g_client) return;
+  uint32_t age = now-g_winStart;
+  bool timeUp = age > BLE_WINDOW_MAX_MS;
+  uint8_t needReads = (g_ovenSerial.length()==0) ? 4 : 3;
+  bool ready = age >= BLE_WINDOW_MIN_MS
+            && g_caps.detected
+            && g_alarmDone && !g_alarmDirty
+            && g_pollSent >= needReads
+            && !pendBusy()
+            && now-g_lastTxMs >= 600;
+  if(!ready && !timeUp) return;
+  if(g_closing && now-g_closeMs < 3000) return;                // disconnect already requested
+  g_closing=true; g_closeMs=now;
+  g_nextScanAt = now + cyclePause();
+  Serial.printf(">> BLE window closed after %lu ms (%s%s) -> next in %lu s\n", (unsigned long)age,
+                ready?"complete":"time limit", pendBusy()?", commands still pending":"",
+                (unsigned long)((g_nextScanAt-now)/1000));
+  g_client->disconnect();                                      // onDisconnect -> loop() cleanup
 }
 // Feed display inputs to the command API + render periodically.
 static void displayTick(){
@@ -797,21 +929,36 @@ void loop(){
   while(Serial.available()){ char c=(char)Serial.read();
     if(c=='\n'||c=='\r'){ if(line.length()){handleLine(line);line="";} } else line+=c; }
   if(g_doConnect){ g_doConnect=false;
-    if(!connectTarget()){ delete g_target; g_target=nullptr; startScan(); } return; }
+    if(!connectTarget()){
+      delete g_target; g_target=nullptr;
+      if(g_cycle) g_nextScanAt = millis() + 1000 + random(2000);   // oven busy (remote?) -> retry shortly
+      else startScan();
+    } else {
+      g_winStart = g_lastWinMs = millis(); g_closing=false; g_pollSent=0;
+      if(g_cycle) Serial.println(">> BLE window opened");
+    }
+    return; }
   // BLE link dropped: free the stale client/target so a fresh scan+reconnect can start
   // (otherwise g_target stays set and the rescan below never runs -> stuck offline).
   if(!g_connected && g_client){
     NimBLEDevice::deleteClient(g_client); g_client=nullptr;
     if(g_target){ delete g_target; g_target=nullptr; }
     g_abf1=g_abf2=nullptr;
-    Serial.println(">> BLE cleanup after disconnect -> rescanning");
+    pendRelease();                                   // unconfirmed writes are resent next window
+    if(g_cycle){
+      uint32_t now=millis();
+      if((int32_t)(g_nextScanAt-now) <= 0) g_nextScanAt = now + cyclePause();   // unplanned drop
+      Serial.printf(">> BLE released, next window in %lu s\n", (unsigned long)((g_nextScanAt-now)/1000));
+    } else Serial.println(">> BLE cleanup after disconnect -> rescanning");
   }
-  if(!g_connected && !g_target && !g_scanActive){ startScan(); }
+  if(!g_connected && !g_target && !g_scanActive && (!g_cycle || (int32_t)(millis()-g_nextScanAt) >= 0)){ startScan(); }
   heartbeat();
   alarmScan();      // read alarm-log history (pauses pollTick while reading)
   pollTick();
   netTick();
   clockTick();      // auto-sync oven RTC from NTP (via Fn 0x10; once after connect, then daily)
+  pendFlush();      // send queued commands (MQTT/display/serial) while the link is up
+  cycleTick();      // cycle mode: close the BLE window when everything is done
   displayTick();
   delay(20);
 }

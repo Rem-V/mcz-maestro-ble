@@ -22,6 +22,8 @@ static const uint16_t REG_DT_SECWD   = 0x0387; // 903: hi=weekday(0=Mon..6=Sun),
 static const uint16_t REG_DT_TRIGGER = 0x0388; // 904: hi=set_orodatario, lo=am_pm -> write 0x0100 to commit
 // Status (read):
 static const uint16_t REG_ROOM     = 0x02BC;  // Room temp  ÷10
+static const uint16_t REG_NTC2     = 0x02BD;  // temp_NTC2 (701): NTC probe 2 ÷10 (seen = remote/ambient probe value)
+static const uint16_t REG_AMB_INSTALL = 0x0326; // temp_amb_install (806): installation room temp ÷10 (probe shown on the oven)
 static const uint16_t REG_BOILER_T = 0x02BF;  // temp_caldaia (703): boiler water temp ÷10 (Hydro)
 static const uint16_t REG_PUFFER_T = 0x02C0;  // temp_puffer  (704): buffer tank temp ÷10 (Hydro)
 static const uint16_t REG_BOARD    = 0x02C1;  // Control board temp ÷10
@@ -85,7 +87,9 @@ static const float TEMP_MIN_C = 5.0f, TEMP_MAX_C = 45.0f;  // Plausibility limit
 
 // ---- Running oven state ----------------------------------------------------
 struct OvenState {
-  float    roomC      = NAN;   // Room temperature
+  float    roomC      = NAN;   // Room temperature (NTC1, 0x02BC: sensor on the oven itself)
+  float    ambC       = NAN;   // Installation room temperature (0x0326: probe shown on the oven display)
+  float    ntc2C      = NAN;   // NTC probe 2 (0x02BD)
   float    boilerC    = NAN;   // Boiler water temperature (Hydro, 0x02BF)
   float    pufferC    = NAN;   // Buffer tank temperature (Hydro, 0x02C0)
   float    hystAmbNeg = NAN;   // Ambient hysteresis - (0x03F3)

@@ -125,7 +125,7 @@ static void publishDiscovery(){
     d["unique_id"] = g_id + "_climate";
     d["availability_topic"] = T_AVAIL;
     d["current_temperature_topic"]    = T_STATE;
-    d["current_temperature_template"] = "{{ value_json.room }}";
+    d["current_temperature_template"] = "{{ value_json.amb if value_json.amb is defined else value_json.room }}";   // remote/ambient probe, fallback: oven sensor
     d["temperature_command_topic"]    = T_SET_TEMP;
     d["temperature_state_topic"]      = T_STATE;
     d["temperature_state_template"]   = "{{ value_json.setpoint }}";
@@ -166,7 +166,7 @@ static void publishDiscovery(){
     d["command_topic"] = T_SET_FAN;
     d["state_topic"]   = T_STATE;
     // Live level 0x0324 (1..N) -> option; Auto is not distinguishable from the actual value.
-    d["value_template"]= "{{ value_json.fan_level | string if value_json.fan_level is defined else '' }}";
+    d["value_template"]= "{{ value_json.fan_level | string if value_json.fan_level is defined and value_json.fan_level > 0 else 'None' }}";
     JsonArray op = d["options"].to<JsonArray>();
     op.add("Auto");
     for (int i=1;i<=fanLevels;i++){ char b[4]; snprintf(b,sizeof(b),"%d",i); op.add(b); }
@@ -208,6 +208,8 @@ static void publishDiscovery(){
   addSensor("fumes", "Flue gas temperature", "{{ value_json.fumes }}",  "°C", "temperature", "measurement");
   addSensor("board", "Control board temperature", "{{ value_json.board }}", "°C", "temperature", "measurement");
   addSensor("room",  "Room temperature",     "{{ value_json.room }}",   "°C", "temperature", "measurement");
+  addSensor("amb",   "Ambient temperature (probe)", "{{ value_json.amb }}",  "°C", "temperature", "measurement");
+  addSensor("ntc2",  "NTC2 temperature",     "{{ value_json.ntc2 }}",   "°C", "temperature", "measurement");
   addSensor("fan_room", "Flue gas fan",  "{{ value_json.fan_room }}", "rpm", "", "measurement");
   addSensor("fan_comb", "Combustion fan", "{{ value_json.fan_comb }}", "rpm", "", "measurement");
   addSensor("active", "Active",             "{{ value_json.active }}", "", "", "measurement");
@@ -258,6 +260,8 @@ static void publishDiscovery(){
 static void publishState(){
   JsonDocument d;
   if (!isnan(g_oven.roomC))     d["room"]     = roundf(g_oven.roomC*10)/10.0;
+  if (!isnan(g_oven.ambC))      d["amb"]      = roundf(g_oven.ambC*10)/10.0;
+  if (!isnan(g_oven.ntc2C))     d["ntc2"]     = roundf(g_oven.ntc2C*10)/10.0;
   if (!isnan(g_oven.setpointC)) d["setpoint"] = roundf(g_oven.setpointC*10)/10.0;
   if (!isnan(g_oven.boardC))    d["board"]    = roundf(g_oven.boardC*10)/10.0;
   if (!isnan(g_oven.fumesC))    d["fumes"]    = roundf(g_oven.fumesC*10)/10.0;
