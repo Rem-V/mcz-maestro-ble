@@ -1,3 +1,21 @@
+# Intro
+
+This project is a fork based on the excellent work done by [foyewmaddeeb/mcz-maestro-ble](https://github.com/foyewmaddeeb/mcz-maestro-ble)
+
+I had to modify it because the original program connects to the stove via Bluetooth and never releases the connection.
+
+As it happens, I own an MCZ Easy remote control (Bluetooth), which allows me to adjust the temperature and, more importantly, read the actual room temperature (which is much more accurate than the temperature measured by the stove itself).
+
+This version therefore introduces an operating mode based on regular connection/disconnection cycles, allowing the remote control and the gateway to take turns communicating with the stove.
+
+Commands are slightly less responsive (you have to wait for the next cycle), but this works perfectly fine for me.
+
+**New settings to look at:**
+
+```
+BLE_CYCLE_MODE 1 	// 1 = short sessions, 0 = permanent connection (old behaviour)
+BLE_PAUSE_MS 30000 	// pause between two connection windows
+```
 # MCZ Oven Local Bridge
 
 The goal of this project is to provide local access to *your* oven without relying on the MCZ cloud. It acts as a bridge that connects to your oven's display via Bluetooth and forwards the data over Wi-Fi to an MQTT server.
